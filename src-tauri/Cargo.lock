@@ -687,7 +687,7 @@ dependencies = [
 
 [[package]]
 name = "dns-x"
-version = "1.1.5"
+version = "1.1.6"
 dependencies = [
  "bytes",
  "core-foundation 0.10.1",

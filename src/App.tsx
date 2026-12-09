@@ -277,11 +277,13 @@ export default function App({
     [availableUpdate]
   )
 
+  const routeEditorId = routeEditor?.id
+
   useEffect(() => {
-    if (!routeEditor) return
+    if (!routeEditorId) return
     const timer = window.setTimeout(() => routeAddressRef.current?.focus(), 0)
     return () => window.clearTimeout(timer)
-  }, [routeEditor])
+  }, [routeEditorId])
 
   const change = (patch: Partial<Config>) => {
     setSettingsError(null)
