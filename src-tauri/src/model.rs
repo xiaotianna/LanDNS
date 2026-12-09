@@ -12,6 +12,18 @@ pub const LOG_PATH: &str = "/Library/Application Support/DNS X/service.jsonl";
 pub const PLIST_PATH: &str = "/Library/LaunchDaemons/app.dnsx.service.plist";
 pub const SERVICE_LABEL: &str = "app.dnsx.service";
 
+fn default_local_http_port() -> u16 {
+    8088
+}
+
+fn default_local_https_port() -> u16 {
+    8443
+}
+
+fn legacy_lan_running() -> bool {
+    true
+}
+
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -46,6 +58,10 @@ pub struct Config {
     pub upstream_dns: String,
     pub interface_name: String,
     pub proxy_enabled: bool,
+    #[serde(default = "default_local_http_port")]
+    pub local_http_port: u16,
+    #[serde(default = "default_local_https_port")]
+    pub local_https_port: u16,
     pub ttl: u32,
     pub routes: Vec<ProxyRoute>,
 }
@@ -57,10 +73,16 @@ impl Default for Config {
             upstream_dns: "1.1.1.1".into(),
             interface_name: String::new(),
             proxy_enabled: false,
+            local_http_port: default_local_http_port(),
+            local_https_port: default_local_https_port(),
             ttl: 15,
             routes: vec![],
         }
     }
+}
+
+pub fn is_localhost_name(name: &str) -> bool {
+    name == "localhost" || name.ends_with(".localhost")
 }
 
 pub fn valid_dns_name(value: &str) -> bool {
@@ -78,6 +100,28 @@ pub fn valid_dns_name(value: &str) -> bool {
 }
 
 impl Config {
+    pub fn local_hostnames(&self) -> Vec<String> {
+        if !self.proxy_enabled {
+            return Vec::new();
+        }
+        let mut names: Vec<_> = self
+            .routes
+            .iter()
+            .filter(|route| route.enabled && route.subdomain != "*")
+            .map(|route| route.effective_hostname(&self.domain))
+            .filter(|name| is_localhost_name(name))
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    pub fn lan_enabled(&self) -> bool {
+        self.local_hostnames().is_empty()
+            || self.routes.iter().any(|route| {
+                route.enabled && !is_localhost_name(&route.effective_hostname(&self.domain))
+            })
+    }
+
     pub fn bonjour_hostnames(&self) -> Result<Vec<String>, String> {
         let local_suffix = self.domain == "local" || self.domain.ends_with(".local");
         let mut names = Vec::new();
@@ -102,12 +146,13 @@ impl Config {
     }
 
     pub fn resolves_hostname(&self, name: &str) -> bool {
-        name == self.domain
-            || name.ends_with(&format!(".{}", self.domain))
-            || self
-                .routes
-                .iter()
-                .any(|route| route.enabled && route.hostname.as_deref() == Some(name))
+        !is_localhost_name(name)
+            && (name == self.domain
+                || name.ends_with(&format!(".{}", self.domain))
+                || self
+                    .routes
+                    .iter()
+                    .any(|route| route.enabled && route.hostname.as_deref() == Some(name)))
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -147,6 +192,14 @@ impl Config {
         if self.routes.len() > 100 {
             return Err("最多支持 100 条代理规则。".into());
         }
+        let local_ports = [self.local_http_port, self.local_https_port];
+        if local_ports.iter().any(|port| matches!(port, 0 | 53 | 80)) {
+            return Err("本机入口端口须在 1 至 65535 之间，且不能使用 53 或 80。".into());
+        }
+        if self.local_http_port == self.local_https_port {
+            return Err("本机 HTTP 和 HTTPS 入口须使用不同的端口。".into());
+        }
+        let local_enabled = !self.local_hostnames().is_empty();
         let mut names = HashSet::new();
         let mut ids = HashSet::new();
         for route in &self.routes {
@@ -184,6 +237,9 @@ impl Config {
                     );
                 }
             }
+            if route.subdomain == "*" && is_localhost_name(&self.domain) {
+                return Err(".localhost 项目需要具体的访问域名，不能使用 *。".into());
+            }
             if !names.insert(route.effective_hostname(&self.domain)) {
                 return Err("每个访问域名只能有一条代理规则。".into());
             }
@@ -191,6 +247,12 @@ impl Config {
                 return Err(
                     "目标端口须在 1 至 65535 之间，且不能使用本应用占用的 53 或 80。".into(),
                 );
+            }
+            if local_enabled && route.enabled && local_ports.contains(&route.port) {
+                return Err(format!(
+                    "项目「{}」的目标端口 {} 与本机入口端口冲突。",
+                    route.name, route.port
+                ));
             }
         }
         Ok(())
@@ -209,6 +271,12 @@ pub struct NetworkInfo {
 #[serde(rename_all = "camelCase")]
 pub struct ServiceStatus {
     pub running: bool,
+    #[serde(default = "legacy_lan_running")]
+    pub lan_running: bool,
+    #[serde(default)]
+    pub local_running: bool,
+    #[serde(default)]
+    pub local_error: Option<String>,
     #[serde(default)]
     pub version: Option<String>,
     pub pid: Option<u32>,
@@ -236,6 +304,7 @@ pub struct Snapshot {
     pub network: Option<NetworkInfo>,
     pub interfaces: Vec<NetworkInfo>,
     pub service: ServiceStatus,
+    pub local_certificate_trusted: bool,
     pub logs: Vec<LogEntry>,
     pub installed: bool,
     pub service_loaded: bool,

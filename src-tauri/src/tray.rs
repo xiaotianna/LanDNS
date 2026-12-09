@@ -1,4 +1,4 @@
-use crate::model::{Config, ProxyRoute};
+use crate::model::{is_localhost_name, Config, ProxyRoute};
 use crate::ngrok::NgrokStatus;
 use std::{sync::Mutex, thread, time::Duration};
 use tauri::{
@@ -62,11 +62,15 @@ fn on_menu(app: &AppHandle, id: &str) {
         "show" => reveal(app),
         "show-proxy" => open_page(app, "proxy"),
         "show-tunnel" => open_page(app, "ngrok"),
-        id if id.starts_with("open-project:") => {
-            let route_id = id.trim_start_matches("open-project:").to_string();
+        id if id.starts_with("open-project:") || id.starts_with("open-project-https:") => {
+            let Some((action, route_id)) = id.split_once(':') else {
+                return;
+            };
+            let secure = action == "open-project-https";
+            let route_id = route_id.to_owned();
             let app = app.clone();
             thread::spawn(move || {
-                let _ = open_project(&app, &route_id);
+                let _ = open_project(&app, &route_id, secure);
             });
         }
         id if id.starts_with("open-public:") => {
@@ -96,7 +100,7 @@ fn open_page(app: &AppHandle, page: &str) {
     let _ = app.emit("tray-open", page);
 }
 
-fn open_project(app: &AppHandle, route_id: &str) -> Result<(), String> {
+fn open_project(app: &AppHandle, route_id: &str, secure: bool) -> Result<(), String> {
     let config = crate::platform::load_config(app)?;
     let route = config
         .routes
@@ -106,8 +110,12 @@ fn open_project(app: &AppHandle, route_id: &str) -> Result<(), String> {
     if !route.enabled {
         return Err("这个本地项目已停用。".into());
     }
-    let url = project_url(route, &config.domain).ok_or("这个项目没有可打开的网址。")?;
-    crate::open_configured_http(app, &url)
+    let url = project_url(route, &config, secure).ok_or("这个项目没有可打开的网址。")?;
+    if secure && !crate::local_trust::is_trusted() {
+        open_page(app, "proxy");
+        return Ok(());
+    }
+    crate::open_configured_url(app, &url)
 }
 
 static LAST: Mutex<String> = Mutex::new(String::new());
@@ -145,7 +153,11 @@ fn collect(app: &AppHandle) -> TrayModel {
     let (projects_title, projects) = match &snapshot {
         Ok(snapshot) => (
             project_title(snapshot.config.routes.len(), snapshot.service.running),
-            project_lines(&snapshot.config, snapshot.service.running),
+            project_lines(
+                &snapshot.config,
+                snapshot.service.lan_running,
+                snapshot.service.local_running,
+            ),
         ),
         Err(error) => (
             "本地项目".into(),
@@ -208,7 +220,7 @@ fn project_title(count: usize, service_running: bool) -> String {
     }
 }
 
-fn project_lines(config: &Config, service_running: bool) -> Vec<Line> {
+fn project_lines(config: &Config, lan_running: bool, local_running: bool) -> Vec<Line> {
     let mut lines = Vec::new();
     if config.routes.is_empty() {
         lines.push(Line {
@@ -219,9 +231,32 @@ fn project_lines(config: &Config, service_running: bool) -> Vec<Line> {
     let hidden = config.routes.len().saturating_sub(MAX_PROJECTS);
     for route in config.routes.iter().take(MAX_PROJECTS) {
         let host = project_host(route, &config.domain);
+        if is_localhost_name(&host) {
+            for secure in [false, true] {
+                let Some(url) = project_url(route, config, secure) else {
+                    continue;
+                };
+                let enabled = route.enabled && local_running && config.proxy_enabled;
+                let action = if secure {
+                    "open-project-https"
+                } else {
+                    "open-project"
+                };
+                let disabled = if route.enabled { "" } else { " · 已停用" };
+                lines.push(Line {
+                    text: format!(
+                        "{} · {url} → localhost:{}{disabled}",
+                        route_name(route),
+                        route.port
+                    ),
+                    action: enabled.then(|| format!("{action}:{}", route.id)),
+                });
+            }
+            continue;
+        }
         let mut text = format!("{} · {host} → localhost:{}", route_name(route), route.port);
-        let url = project_url(route, &config.domain);
-        let clickable = route.enabled && service_running && config.proxy_enabled && url.is_some();
+        let url = project_url(route, config, false);
+        let clickable = route.enabled && lan_running && config.proxy_enabled && url.is_some();
         if !route.enabled {
             text.push_str(" · 已停用");
         }
@@ -298,15 +333,24 @@ fn project_host(route: &ProxyRoute, domain: &str) -> String {
     route.effective_hostname(domain)
 }
 
-fn project_url(route: &ProxyRoute, domain: &str) -> Option<String> {
+fn project_url(route: &ProxyRoute, config: &Config, secure: bool) -> Option<String> {
     if route.subdomain == "*" && route.hostname.as_deref().unwrap_or("").is_empty() {
         return None;
     }
-    let host = project_host(route, domain);
+    let host = project_host(route, &config.domain);
     if host.contains('*') || host.is_empty() {
         return None;
     }
-    Some(format!("http://{host}"))
+    if is_localhost_name(&host) {
+        let (scheme, port) = if secure {
+            ("https", config.local_https_port)
+        } else {
+            ("http", config.local_http_port)
+        };
+        Some(format!("{scheme}://{host}:{port}"))
+    } else {
+        (!secure).then(|| format!("http://{host}"))
+    }
 }
 
 fn render(app: &AppHandle, model: &TrayModel) -> Result<Menu<Wry>, String> {
@@ -387,6 +431,7 @@ mod tests {
             proxy_enabled: true,
             ttl: 15,
             routes,
+            ..Config::default()
         }
     }
 
@@ -429,7 +474,7 @@ mod tests {
             route("控制台", "app", 3002, true),
             route("旧项目", "old", 3003, false),
         ]);
-        let lines = project_lines(&config, true);
+        let lines = project_lines(&config, true, false);
         assert_eq!(lines[0].text, "控制台 · app.dev.test → localhost:3002");
         assert_eq!(lines[0].action.as_deref(), Some("open-project:id-app"));
         assert!(lines[1].text.contains("已停用"));
@@ -440,7 +485,7 @@ mod tests {
             "app.dev.test"
         );
         assert_eq!(
-            project_url(&config.routes[0], &config.domain).as_deref(),
+            project_url(&config.routes[0], &config, false).as_deref(),
             Some("http://app.dev.test")
         );
     }

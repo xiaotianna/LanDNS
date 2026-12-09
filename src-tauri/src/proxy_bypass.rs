@@ -6,7 +6,11 @@ pub const STATE_FILE: &str = "proxy-bypass.json";
 type ManagedDomains = BTreeMap<String, Vec<String>>;
 
 fn desired_domains(config: &Config) -> Vec<String> {
-    let mut domains = vec![config.domain.clone(), format!("*.{}", config.domain)];
+    let mut domains = if config.lan_enabled() {
+        vec![config.domain.clone(), format!("*.{}", config.domain)]
+    } else {
+        config.local_hostnames()
+    };
     domains.extend(
         config
             .routes

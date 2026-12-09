@@ -1,10 +1,14 @@
 use crate::model::{
-    now, Config, LogEntry, NetworkInfo, ServiceStatus, LOG_PATH, SERVICE_CONFIG, STATUS_PATH,
+    is_localhost_name, now, Config, LogEntry, NetworkInfo, ServiceStatus, LOG_PATH, SERVICE_CONFIG,
+    SERVICE_DIR, STATUS_PATH,
 };
 use bytes::Bytes;
 use hickory_proto::{
     op::{Message, MessageType, OpCode, ResponseCode},
-    rr::{rdata::A, DNSClass, RData, Record, RecordType},
+    rr::{
+        rdata::{A, AAAA},
+        DNSClass, RData, Record, RecordType,
+    },
 };
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full};
 use hyper::{
@@ -18,7 +22,8 @@ use std::{
     convert::Infallible,
     fs::{self, OpenOptions},
     io::Write,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::Path,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -26,15 +31,17 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
     sync::{watch, Semaphore},
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
+use tokio_rustls::TlsAcceptor;
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_QUERY: usize = 4096;
+const LEAF_RENEW_AFTER: u64 = 300 * 24 * 60 * 60;
 type Body = UnsyncBoxBody<Bytes, hyper::Error>;
 type HttpClient = Client<HttpConnector, Incoming>;
 
@@ -44,16 +51,53 @@ struct Counters {
     proxy: AtomicU64,
 }
 
-struct Context {
+struct DnsContext {
     config: Config,
     ip: Ipv4Addr,
     mask: Ipv4Addr,
     upstream: SocketAddr,
     counters: Arc<Counters>,
-    dns_slots: Arc<Semaphore>,
-    http_slots: Arc<Semaphore>,
+    slots: Arc<Semaphore>,
+}
+
+struct ProxyContext {
+    config: Config,
+    lan_subnet: Option<(Ipv4Addr, Ipv4Addr)>,
+    local_ports_active: bool,
+    counters: Arc<Counters>,
+    slots: Arc<Semaphore>,
     client: HttpClient,
     stopped: watch::Receiver<()>,
+}
+
+impl ProxyContext {
+    fn new(
+        config: &Config,
+        lan_subnet: Option<(Ipv4Addr, Ipv4Addr)>,
+        counters: Arc<Counters>,
+        stopped: watch::Receiver<()>,
+    ) -> Self {
+        let mut connector = HttpConnector::new();
+        connector.set_connect_timeout(Some(Duration::from_secs(5)));
+        Self {
+            config: config.clone(),
+            lan_subnet,
+            local_ports_active: !config.local_hostnames().is_empty(),
+            counters,
+            slots: Arc::new(Semaphore::new(128)),
+            stopped,
+            client: Client::builder(TokioExecutor::new())
+                .pool_timer(TokioTimer::new())
+                .pool_idle_timeout(Duration::from_secs(30))
+                .build(connector),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum TcpService {
+    Dns(Arc<DnsContext>),
+    Http(Arc<ProxyContext>, Option<TlsAcceptor>),
 }
 
 pub fn run() -> Result<(), String> {
@@ -70,6 +114,8 @@ pub fn run() -> Result<(), String> {
 
 async fn serve(config: Config) -> Result<(), String> {
     let counters = Arc::new(Counters::default());
+    let local_names = config.local_hostnames();
+    let lan_enabled = config.lan_enabled();
     let mut status = ServiceStatus {
         running: false,
         version: Some(env!("CARGO_PKG_VERSION").into()),
@@ -81,101 +127,151 @@ async fn serve(config: Config) -> Result<(), String> {
         dns_queries: 0,
         proxy_requests: 0,
         last_error: None,
+        local_running: false,
+        local_error: None,
+        lan_running: false,
     };
-    let mut tasks: Vec<JoinHandle<Result<(), String>>> = Vec::new();
-    let mut stop: Option<watch::Sender<()>> = None;
+    let mut lan_tasks = Vec::new();
+    let mut lan_stop = None;
+    let mut local_tasks: Vec<JoinHandle<Result<(), String>>> = Vec::new();
+    let mut local_stop = None;
+    let mut local_started_at = 0;
     let mut active = String::new();
     let mut tick = tokio::time::interval(Duration::from_secs(3));
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| e.to_string())?;
-    log("info", "后台服务已启动，正在查找局域网接口");
+    log("info", "后台服务已启动");
     loop {
         tokio::select! {
             _ = tick.tick() => {},
             _ = terminate.recv() => break,
             _ = tokio::signal::ctrl_c() => break,
         }
-        let network = crate::platform::detect_network(&config);
-        let next = network
-            .as_ref()
-            .map(|n| format!("{}:{}:{}", n.interface_name, n.ip, n.netmask));
-        let failed = tasks.iter().any(JoinHandle::is_finished);
-        if next.as_ref().is_ok_and(|n| n != &active) || next.is_err() || failed || tasks.is_empty()
+        if !local_names.is_empty()
+            && (local_tasks.is_empty()
+                || local_tasks.iter().any(JoinHandle::is_finished)
+                || now().saturating_sub(local_started_at) >= LEAF_RENEW_AFTER)
         {
-            drop(stop.take());
-            for task in tasks.drain(..) {
-                task.abort();
-                if let Ok(Err(error)) = task.await {
-                    log("error", &error);
+            stop_listeners(&mut local_tasks, &mut local_stop).await;
+            let (stop_sender, stop_receiver) = watch::channel(());
+            let outcome =
+                start_local_listeners(&config, &local_names, counters.clone(), stop_receiver).await;
+            status.local_running = outcome.is_ok();
+            match outcome {
+                Ok(tasks) => {
+                    local_tasks = tasks;
+                    local_stop = Some(stop_sender);
+                    local_started_at = now();
+                    status.local_error = None;
+                    log(
+                        "info",
+                        &format!(
+                            "本机代理已监听 HTTP {}、HTTPS {}",
+                            config.local_http_port, config.local_https_port
+                        ),
+                    );
                 }
+                Err(error) => set_listener_error(&mut status.local_error, error),
             }
-            status.running = false;
-            active.clear();
-            let outcome = match network {
-                Ok(network) => {
-                    status.ip = Some(network.ip.clone());
-                    status.interface_name = Some(network.interface_name.clone());
-                    let (stop_sender, stop_receiver) = watch::channel(());
-                    match start_listeners(&config, &network, counters.clone(), stop_receiver).await
-                    {
-                        Ok(new_tasks) => {
-                            active = format!(
-                                "{}:{}:{}",
-                                network.interface_name, network.ip, network.netmask
-                            );
-                            tasks = new_tasks;
-                            stop = Some(stop_sender);
-                            status.running = true;
-                            log(
-                                "info",
-                                &format!(
-                                    "DNS 已监听 {}:53，泛域名指向 {}{}",
-                                    network.ip,
-                                    network.ip,
-                                    if config.proxy_enabled {
-                                        "；HTTP 代理已监听 80 端口"
-                                    } else {
-                                        ""
-                                    }
-                                ),
-                            );
-                            Ok(())
+        }
+        if lan_enabled {
+            let network = crate::platform::detect_network(&config);
+            let next = network
+                .as_ref()
+                .ok()
+                .map(|n| format!("{}:{}:{}", n.interface_name, n.ip, n.netmask));
+            if next.as_ref().is_some_and(|n| n != &active)
+                || next.is_none()
+                || lan_tasks.iter().any(JoinHandle::is_finished)
+                || lan_tasks.is_empty()
+            {
+                stop_listeners(&mut lan_tasks, &mut lan_stop).await;
+                status.lan_running = false;
+                active.clear();
+                match network {
+                    Ok(network) => {
+                        status.ip = Some(network.ip.clone());
+                        status.interface_name = Some(network.interface_name.clone());
+                        let (stop_sender, stop_receiver) = watch::channel(());
+                        match start_lan_listeners(
+                            &config,
+                            &network,
+                            counters.clone(),
+                            stop_receiver,
+                        )
+                        .await
+                        {
+                            Ok(tasks) => {
+                                active = next.unwrap_or_default();
+                                lan_tasks = tasks;
+                                lan_stop = Some(stop_sender);
+                                status.lan_running = true;
+                                status.last_error = None;
+                                log(
+                                    "info",
+                                    &format!(
+                                        "DNS 已监听 {}:53，泛域名指向 {}{}",
+                                        network.ip,
+                                        network.ip,
+                                        if config.proxy_enabled {
+                                            "；HTTP 代理已监听 80 端口"
+                                        } else {
+                                            ""
+                                        }
+                                    ),
+                                );
+                            }
+                            Err(error) => set_listener_error(&mut status.last_error, error),
                         }
-                        Err(error) => Err(error),
+                    }
+                    Err(error) => {
+                        status.ip = None;
+                        status.interface_name = None;
+                        set_listener_error(&mut status.last_error, error);
                     }
                 }
-                Err(error) => {
-                    status.ip = None;
-                    status.interface_name = None;
-                    Err(error)
-                }
-            };
-            let error = outcome.err();
-            if error != status.last_error {
-                if let Some(error) = &error {
-                    log("error", error);
-                }
             }
-            status.last_error = error;
         }
+        status.running = status.local_running || status.lan_running;
         status.updated_at = Some(now());
         status.dns_queries = counters.dns.load(Ordering::Relaxed);
         status.proxy_requests = counters.proxy.load(Ordering::Relaxed);
         write_status(&status)?;
     }
-    drop(stop);
-    for task in tasks {
-        task.abort();
-        let _ = task.await;
-    }
+    stop_listeners(&mut local_tasks, &mut local_stop).await;
+    stop_listeners(&mut lan_tasks, &mut lan_stop).await;
     status.running = false;
+    status.local_running = false;
+    status.lan_running = false;
     status.updated_at = Some(now());
     write_status(&status)?;
     log("info", "后台服务已停止");
     Ok(())
 }
 
-async fn start_listeners(
+fn set_listener_error(status_error: &mut Option<String>, error: String) {
+    if status_error.as_ref() != Some(&error) {
+        log("error", &error);
+    }
+    *status_error = Some(error);
+}
+
+async fn stop_listeners(
+    tasks: &mut Vec<JoinHandle<Result<(), String>>>,
+    stop: &mut Option<watch::Sender<()>>,
+) {
+    drop(stop.take());
+    for task in tasks.iter() {
+        task.abort();
+    }
+    for task in tasks.drain(..) {
+        if let Ok(Err(error)) = task.await {
+            log("error", &error);
+        }
+    }
+}
+
+async fn start_lan_listeners(
     config: &Config,
     network: &NetworkInfo,
     counters: Arc<Counters>,
@@ -197,21 +293,21 @@ async fn start_listeners(
     {
         return Err("上游 DNS 不能指向本机，避免循环解析".into());
     }
-    let mut connector = HttpConnector::new();
-    connector.set_connect_timeout(Some(Duration::from_secs(5)));
-    let context = Arc::new(Context {
+    let proxy = config.proxy_enabled.then(|| {
+        Arc::new(ProxyContext::new(
+            config,
+            Some((ip, mask)),
+            counters.clone(),
+            stopped,
+        ))
+    });
+    let context = Arc::new(DnsContext {
         config: config.clone(),
         ip,
         mask,
         upstream: SocketAddr::new(upstream_ip.into(), 53),
         counters,
-        dns_slots: Arc::new(Semaphore::new(128)),
-        http_slots: Arc::new(Semaphore::new(128)),
-        stopped,
-        client: Client::builder(TokioExecutor::new())
-            .pool_timer(TokioTimer::new())
-            .pool_idle_timeout(Duration::from_secs(30))
-            .build(connector),
+        slots: Arc::new(Semaphore::new(128)),
     });
     // Bind everything before spawning so a busy port cannot leave a half-running service.
     let mut sockets = Vec::new();
@@ -239,12 +335,53 @@ async fn start_listeners(
     }
     for (udp, tcp, http) in sockets {
         tasks.push(tokio::spawn(udp_server(udp, context.clone())));
-        tasks.push(tokio::spawn(tcp_server(tcp, context.clone(), false)));
-        if let Some(http) = http {
-            tasks.push(tokio::spawn(tcp_server(http, context.clone(), true)));
+        tasks.push(tokio::spawn(tcp_server(
+            tcp,
+            TcpService::Dns(context.clone()),
+        )));
+        if let (Some(http), Some(proxy)) = (http, &proxy) {
+            tasks.push(tokio::spawn(tcp_server(
+                http,
+                TcpService::Http(proxy.clone(), None),
+            )));
         }
     }
     Ok(tasks)
+}
+
+async fn start_local_listeners(
+    config: &Config,
+    names: &[String],
+    counters: Arc<Counters>,
+    stopped: watch::Receiver<()>,
+) -> Result<Vec<JoinHandle<Result<(), String>>>, String> {
+    let mut listeners = Vec::new();
+    for (port, secure) in [
+        (config.local_http_port, false),
+        (config.local_https_port, true),
+    ] {
+        for ip in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ] {
+            let address = SocketAddr::new(ip, port);
+            let listener = TcpListener::bind(address)
+                .await
+                .map_err(|e| format!("无法监听本机代理 {address}（端口可能已被占用）：{e}"))?;
+            listeners.push((listener, secure));
+        }
+    }
+    let tls = crate::local_tls::acceptor(&Path::new(SERVICE_DIR).join("tls"), names)?;
+    let context = Arc::new(ProxyContext::new(config, None, counters, stopped));
+    Ok(listeners
+        .into_iter()
+        .map(|(listener, secure)| {
+            tokio::spawn(tcp_server(
+                listener,
+                TcpService::Http(context.clone(), secure.then(|| tls.clone())),
+            ))
+        })
+        .collect())
 }
 
 fn allowed(peer: IpAddr, local: Ipv4Addr, mask: Ipv4Addr) -> bool {
@@ -257,7 +394,7 @@ fn allowed(peer: IpAddr, local: Ipv4Addr, mask: Ipv4Addr) -> bool {
     }
 }
 
-async fn udp_server(socket: UdpSocket, context: Arc<Context>) -> Result<(), String> {
+async fn udp_server(socket: UdpSocket, context: Arc<DnsContext>) -> Result<(), String> {
     let socket = Arc::new(socket);
     let mut buffer = [0u8; MAX_QUERY + 1];
     let mut requests = JoinSet::new();
@@ -266,7 +403,7 @@ async fn udp_server(socket: UdpSocket, context: Arc<Context>) -> Result<(), Stri
             received = socket.recv_from(&mut buffer) => {
                 let (length, peer) = received.map_err(|e| e.to_string())?;
                 if length > MAX_QUERY || !allowed(peer.ip(), context.ip, context.mask) { continue; }
-                let Ok(permit) = context.dns_slots.clone().try_acquire_owned() else { continue; };
+                let Ok(permit) = context.slots.clone().try_acquire_owned() else { continue; };
                 let packet = buffer[..length].to_vec();
                 let context = context.clone();
                 let socket = socket.clone();
@@ -282,32 +419,41 @@ async fn udp_server(socket: UdpSocket, context: Arc<Context>) -> Result<(), Stri
     }
 }
 
-async fn tcp_server(
-    listener: TcpListener,
-    context: Arc<Context>,
-    http: bool,
-) -> Result<(), String> {
+async fn tcp_server(listener: TcpListener, service: TcpService) -> Result<(), String> {
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
             accepted = listener.accept() => {
                 let (stream, peer) = accepted.map_err(|e| e.to_string())?;
-                if !allowed(peer.ip(), context.ip, context.mask) { continue; }
-                let slots = if http { &context.http_slots } else { &context.dns_slots };
+                let (allowed_peer, slots) = match &service {
+                    TcpService::Dns(context) => {
+                        (allowed(peer.ip(), context.ip, context.mask), &context.slots)
+                    }
+                    TcpService::Http(context, _) => {
+                        let allowed_peer = match context.lan_subnet {
+                            Some((ip, mask)) => allowed(peer.ip(), ip, mask),
+                            None => peer.ip().is_loopback(),
+                        };
+                        (allowed_peer, &context.slots)
+                    }
+                };
+                if !allowed_peer { continue; }
                 let Ok(permit) = slots.clone().try_acquire_owned() else { continue; };
-                let context = context.clone();
+                let service = service.clone();
                 connections.spawn(async move {
                     let _permit = permit;
-                    if http {
-                        let service = service_fn(move |request| proxy(request, context.clone(), peer));
-                        let _ = hyper::server::conn::http1::Builder::new()
-                            .timer(TokioTimer::new())
-                            .header_read_timeout(Duration::from_secs(15))
-                            .max_buf_size(32 * 1024)
-                            .serve_connection(TokioIo::new(stream), service)
-                            .with_upgrades().await;
-                    } else {
-                        let _ = tcp_dns(stream, context).await;
+                    match service {
+                        TcpService::Dns(context) => {
+                            let _ = tcp_dns(stream, context).await;
+                        }
+                        TcpService::Http(context, None) => {
+                            serve_http(stream, context, peer, false).await;
+                        }
+                        TcpService::Http(context, Some(tls)) => {
+                            if let Ok(Ok(stream)) = timeout(Duration::from_secs(10), tls.accept(stream)).await {
+                                serve_http(stream, context, peer, true).await;
+                            }
+                        }
                     }
                 });
             }
@@ -316,7 +462,23 @@ async fn tcp_server(
     }
 }
 
-async fn tcp_dns(mut stream: TcpStream, context: Arc<Context>) -> Result<(), std::io::Error> {
+async fn serve_http(
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    context: Arc<ProxyContext>,
+    peer: SocketAddr,
+    secure: bool,
+) {
+    let service = service_fn(move |request| proxy(request, context.clone(), peer, secure));
+    let _ = hyper::server::conn::http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(15))
+        .max_buf_size(32 * 1024)
+        .serve_connection(TokioIo::new(stream), service)
+        .with_upgrades()
+        .await;
+}
+
+async fn tcp_dns(mut stream: TcpStream, context: Arc<DnsContext>) -> Result<(), std::io::Error> {
     loop {
         let length = timeout(Duration::from_secs(10), stream.read_u16()).await?? as usize;
         if !(12..=MAX_QUERY).contains(&length) {
@@ -364,15 +526,21 @@ fn local_reply(request: &Message, config: &Config, ip: Ipv4Addr) -> Option<Messa
         .to_utf8()
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    if config.resolves_hostname(&name) {
+    let localhost = is_localhost_name(&name);
+    if localhost || config.resolves_hostname(&name) {
         let mut response = base_reply(request, ResponseCode::NoError);
         response.set_authoritative(true);
-        if query.query_type() == RecordType::A {
-            response.add_answer(Record::from_rdata(
-                query.name().clone(),
-                config.ttl,
-                RData::A(A(ip)),
-            ));
+        let answer = match query.query_type() {
+            RecordType::A => Some(RData::A(A(if localhost {
+                Ipv4Addr::LOCALHOST
+            } else {
+                ip
+            }))),
+            RecordType::AAAA if localhost => Some(RData::AAAA(AAAA(Ipv6Addr::LOCALHOST))),
+            _ => None,
+        };
+        if let Some(answer) = answer {
+            response.add_answer(Record::from_rdata(query.name().clone(), config.ttl, answer));
         }
         return Some(response);
     }
@@ -383,7 +551,7 @@ fn local_reply(request: &Message, config: &Config, ip: Ipv4Addr) -> Option<Messa
     None
 }
 
-async fn dns_reply(packet: &[u8], context: &Context, tcp: bool) -> Option<Vec<u8>> {
+async fn dns_reply(packet: &[u8], context: &DnsContext, tcp: bool) -> Option<Vec<u8>> {
     let request = Message::from_vec(packet).ok()?;
     if request.message_type() != MessageType::Query {
         return None;
@@ -459,21 +627,25 @@ async fn forward_dns(
     Ok(response)
 }
 
-fn route_port(host: &str, config: &Config) -> Option<u16> {
-    let name = host.trim_end_matches('.').to_ascii_lowercase();
+fn exact_route_port(name: &str, config: &Config) -> Option<u16> {
     config
         .routes
         .iter()
         .find(|r| r.enabled && r.subdomain != "*" && r.effective_hostname(&config.domain) == name)
-        .or_else(|| {
-            name.strip_suffix(&format!(".{}", config.domain))
-                .filter(|subdomain| !subdomain.is_empty())?;
-            config
-                .routes
-                .iter()
-                .find(|r| r.enabled && r.subdomain == "*")
-        })
         .map(|r| r.port)
+}
+
+fn route_port(host: &str, config: &Config) -> Option<u16> {
+    let name = host.trim_end_matches('.').to_ascii_lowercase();
+    exact_route_port(&name, config).or_else(|| {
+        name.strip_suffix(&format!(".{}", config.domain))
+            .filter(|subdomain| !subdomain.is_empty())?;
+        config
+            .routes
+            .iter()
+            .find(|r| r.enabled && r.subdomain == "*")
+            .map(|r| r.port)
+    })
 }
 
 fn strip_hop_headers(headers: &mut HeaderMap) {
@@ -517,8 +689,9 @@ fn text_response(status: StatusCode, text: &'static str) -> Response<Body> {
 
 async fn proxy(
     mut request: Request<Incoming>,
-    context: Arc<Context>,
+    context: Arc<ProxyContext>,
     peer: SocketAddr,
+    secure: bool,
 ) -> Result<Response<Body>, Infallible> {
     context.counters.proxy.fetch_add(1, Ordering::Relaxed);
     if request.method() == hyper::Method::CONNECT {
@@ -528,20 +701,44 @@ async fn proxy(
         ));
     }
     let original_host = request.headers().get(header::HOST).cloned();
-    let host = original_host
+    let local = context.lan_subnet.is_none();
+    let ingress_port = if secure {
+        context.config.local_https_port
+    } else if local {
+        context.config.local_http_port
+    } else {
+        80
+    };
+    let target = original_host
         .as_ref()
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<hyper::http::uri::Authority>().ok())
-        .map(|authority| authority.host().to_owned());
-    let Some((host, port)) =
-        host.and_then(|host| route_port(&host, &context.config).map(|port| (host, port)))
-    else {
+        .and_then(|authority| {
+            let host = authority.host().trim_end_matches('.').to_ascii_lowercase();
+            if local != is_localhost_name(&host)
+                || (local
+                    && authority.as_str().contains(':')
+                    && authority.port_u16() != Some(ingress_port))
+            {
+                return None;
+            }
+            let port = if local {
+                exact_route_port(&host, &context.config)
+            } else {
+                route_port(&host, &context.config)
+            }?;
+            Some((host, port))
+        });
+    let Some((host, port)) = target else {
         return Ok(text_response(
             StatusCode::NOT_FOUND,
             "LanDNS：此域名尚未配置代理规则，请在应用中添加。",
         ));
     };
-    if port == 80 || port == 53 || port == 0 {
+    if matches!(port, 0 | 53 | 80)
+        || (context.local_ports_active
+            && (port == context.config.local_http_port || port == context.config.local_https_port))
+    {
         return Ok(text_response(
             StatusCode::BAD_GATEWAY,
             "LanDNS：目标端口会造成服务回环",
@@ -562,9 +759,6 @@ async fn proxy(
             });
     let on_client_upgrade = websocket.then(|| hyper::upgrade::on(&mut request));
     strip_hop_headers(request.headers_mut());
-    if let Some(value) = original_host {
-        request.headers_mut().insert(header::HOST, value);
-    }
     let untrusted: Vec<_> = request
         .headers()
         .keys()
@@ -584,10 +778,18 @@ async fn proxy(
     );
     request.headers_mut().insert(
         "x-forwarded-proto",
-        header::HeaderValue::from_static("http"),
+        header::HeaderValue::from_static(if secure { "https" } else { "http" }),
     );
-    if let Ok(value) = header::HeaderValue::from_str(&host) {
-        request.headers_mut().insert("x-forwarded-host", value);
+    if let Some(value) = original_host {
+        request.headers_mut().insert(header::HOST, value.clone());
+        if local {
+            request.headers_mut().insert("x-forwarded-host", value);
+            request
+                .headers_mut()
+                .insert("x-forwarded-port", header::HeaderValue::from(ingress_port));
+        } else if let Ok(value) = header::HeaderValue::from_str(&host) {
+            request.headers_mut().insert("x-forwarded-host", value);
+        }
     }
     if websocket {
         request.headers_mut().insert(
@@ -633,7 +835,7 @@ async fn proxy(
                 "LanDNS：上游返回了意外的协议升级",
             ));
         };
-        let Ok(permit) = context.http_slots.clone().try_acquire_owned() else {
+        let Ok(permit) = context.slots.clone().try_acquire_owned() else {
             return Ok(text_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "LanDNS：连接数已达上限",

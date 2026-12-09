@@ -12,6 +12,8 @@ export interface Config {
   upstreamDns: string;
   interfaceName: string;
   proxyEnabled: boolean;
+  localHttpPort: number;
+  localHttpsPort: number;
   ttl: number;
   routes: ProxyRoute[];
 }
@@ -19,6 +21,9 @@ export interface Config {
 export interface NetworkInfo { interfaceName: string; ip: string; netmask: string }
 export interface ServiceStatus {
   running: boolean;
+  lanRunning: boolean;
+  localRunning: boolean;
+  localError: string | null;
   version: string | null;
   pid: number | null;
   ip: string | null;
@@ -38,6 +43,7 @@ export interface Snapshot {
   logs: LogEntry[];
   installed: boolean;
   serviceLoaded: boolean;
+  localCertificateTrusted: boolean;
 }
 export interface DiagnosticResult {
   hostname: string;
@@ -82,5 +88,5 @@ export const DEFAULT_NGROK_SETTINGS: NgrokSettings = {
 
 export const DEFAULT_CONFIG: Config = {
   domain: 'dev.home.arpa', upstreamDns: '1.1.1.1', interfaceName: '',
-  proxyEnabled: false, ttl: 15, routes: [],
+  proxyEnabled: false, localHttpPort: 8088, localHttpsPort: 8443, ttl: 15, routes: [],
 };

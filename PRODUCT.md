@@ -10,7 +10,7 @@ Tauri desktop shell targeting macOS; not a hosted website.
 
 ## Stack
 
-Tauri, React, and Meta Astryx with its Neutral theme. Rust owns the local DNS and HTTP proxy services.
+Tauri, React, and Meta Astryx with its Neutral theme. Rust owns the DNS and HTTP/HTTPS proxy services.
 
 ## Users
 
@@ -24,10 +24,10 @@ Resolve arbitrary subdomains to the Mac's current LAN address, track address cha
 
 - Graphical configuration and start/stop controls; no per-domain hosts edits.
 - The main task is adding a local project by its existing localhost URL and choosing its editable access URL. A full URL sets an independent hostname for that project; a short name uses the default suffix. Saving a project enables the required DNS and HTTP forwarding service together.
-- Keep the overview focused on adding local projects and opening their saved URLs. Manage project targets on the project page; put DNS diagnostics, network status, and network tuning in Settings → Advanced settings, collapsed by default. Keep UI copy short.
+- The project list is the home: add a project and open its URL there. Other devices and public sharing are separate pages. Settings open in a dialog over the current page. Network diagnostics and tuning live under 设置 → 网络. Keep UI copy short.
 - DNS clients must use this Mac as their DNS server or reach it through a configured router resolver.
 - DHCP reservations or router DNS updates are required to keep the DNS endpoint reachable after its IP changes.
-- First version uses IPv4 and HTTP, with WebSocket proxying; HTTPS certificate distribution is outside this version.
+- LAN sharing uses IPv4 and HTTP. `.localhost` projects have separate, configurable loopback HTTP and HTTPS ingress ports shared across projects. HTTPS uses a trusted local CA. Both modes support WebSocket proxying.
 - System service installation uses the macOS administrator prompt to install an independent copy of the current executable, managed by launchd.
 - Development/build and git commands must not be run automatically.
 

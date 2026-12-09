@@ -1,6 +1,6 @@
 use crate::model::{
-    now, Config, LogEntry, NetworkInfo, ServiceStatus, Snapshot, LOG_PATH, PLIST_PATH,
-    SERVICE_CONFIG, SERVICE_DIR, SERVICE_LABEL, STATUS_PATH,
+    is_localhost_name, now, Config, LogEntry, NetworkInfo, ServiceStatus, Snapshot, LOG_PATH,
+    PLIST_PATH, SERVICE_CONFIG, SERVICE_DIR, SERVICE_LABEL, STATUS_PATH,
 };
 use crate::proxy_bypass::STATE_FILE as PROXY_BYPASS_STATE;
 use if_addrs::IfAddr;
@@ -13,6 +13,7 @@ use std::{
 use tauri::Manager;
 
 const RESOLVER_MARKER: &str = "# Managed by DNS X (app.dnsx.service)";
+const SERVICE_PROMPT: &str = "LanDNS 需要管理员权限来管理本机后台服务。";
 
 pub fn interfaces() -> Result<Vec<NetworkInfo>, String> {
     let mut networks = Vec::new();
@@ -197,16 +198,20 @@ pub fn snapshot(app: &tauri::AppHandle) -> Result<Snapshot, String> {
         .is_some_and(|updated| now().saturating_sub(updated) < 15);
     if !process_running || !fresh || service.pid != pid {
         service.running = false;
+        service.lan_running = false;
+        service.local_running = false;
         if process_running && !fresh {
             service.last_error = Some("服务尚未就绪或状态更新已中断".to_owned());
         }
         service.pid = pid;
     }
+    service.lan_running &= service.running;
     Ok(Snapshot {
         config,
         network,
         interfaces: interfaces()?,
         service,
+        local_certificate_trusted: crate::local_trust::is_trusted(),
         logs: logs(),
         installed: Path::new(SERVICE_CONFIG).is_file(),
         service_loaded: service_loaded(),
@@ -225,13 +230,16 @@ fn xml_escape(text: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-fn administrator(script: &str) -> Result<(), String> {
+fn administrator(script: &str, prompt: &str) -> Result<(), String> {
     if !cfg!(target_os = "macos") {
         return Err("后台服务目前仅支持 macOS".to_owned());
     }
     // Pass the script over stdin; neither shell interpolation nor process arguments carry its contents.
-    let escaped = script.replace('\\', "\\\\").replace('"', "\\\"");
-    let apple_script = format!("do shell script \"{escaped}\" with administrator privileges with prompt \"LanDNS 需要安装或管理本机 DNS 后台服务。\"\n");
+    let command = format!("/usr/bin/lockf -k -t 30 /var/run/{SERVICE_LABEL}.lock /bin/sh <<'LANDNS_ADMIN_SCRIPT'\n{script}\nLANDNS_ADMIN_SCRIPT\n");
+    let escaped = command.replace('\\', "\\\\").replace('"', "\\\"");
+    let apple_script = format!(
+        "do shell script \"{escaped}\" with administrator privileges with prompt \"{prompt}\"\n"
+    );
     let mut child = Command::new("/usr/bin/osascript")
         .current_dir("/")
         .arg("-")
@@ -267,6 +275,7 @@ plist={plist}
 label={label}
 marker={marker}
 proxy_bypass_state={proxy_bypass_state}
+keychain=/Library/Keychains/System.keychain
 fail() {{ echo "$1" >&2; exit 1; }}
 for path in '/Library/Application Support' /Library/LaunchDaemons "$service_dir" "$plist" /etc/resolver; do
   [ ! -L "$path" ] || fail "拒绝操作符号链接：$path"
@@ -300,6 +309,15 @@ clear_proxy_bypass() {{
     "$service_dir/dns-x-service" --clear-proxy-bypass
   fi
 }}
+remove_local_ca() {{
+  [ -f "$1" ] && [ ! -L "$1" ] || return 0
+  fingerprint=$(/usr/bin/openssl x509 -in "$1" -noout -sha256 -fingerprint) || return 1
+  hash=$(printf '%s' "${{fingerprint#*=}}" | /usr/bin/tr -d ':')
+  /usr/bin/security remove-trusted-cert -d "$1" >/dev/null 2>&1 || true
+  if /usr/bin/security find-certificate -a -Z "$keychain" | /usr/bin/grep -Fqx "SHA-256 hash: $hash"; then
+    /usr/bin/security delete-certificate -Z "$hash" "$keychain"
+  fi
+}}
 "#,
         service_dir = shell_quote(SERVICE_DIR),
         plist = shell_quote(PLIST_PATH),
@@ -312,13 +330,25 @@ clear_proxy_bypass() {{
 pub fn install_service(app: &tauri::AppHandle, config: Config) -> Result<(), String> {
     config.validate()?;
     config.bonjour_hostnames()?;
-    if interfaces()?
-        .iter()
-        .any(|network| network.ip == config.upstream_dns)
-    {
-        return Err("上游 DNS 不能使用本机的网络地址，这会造成循环转发".to_owned());
-    }
-    detect_network(&config)?;
+    let local_enabled = !config.local_hostnames().is_empty();
+    let lan_enabled = config.lan_enabled();
+    let lan_required = if lan_enabled {
+        if interfaces()?
+            .iter()
+            .any(|network| network.ip == config.upstream_dns)
+        {
+            return Err("上游 DNS 不能使用本机的网络地址，这会造成循环转发".to_owned());
+        }
+        let network = detect_network(&config);
+        if !local_enabled {
+            network?;
+            true
+        } else {
+            network.is_ok()
+        }
+    } else {
+        false
+    };
     let executable = std::env::current_exe()
         .and_then(fs::canonicalize)
         .map_err(|e| format!("无法读取当前程序路径：{e}"))?;
@@ -355,14 +385,22 @@ pub fn install_service(app: &tauri::AppHandle, config: Config) -> Result<(), Str
         directory = xml_escape(SERVICE_DIR)
     );
     fs::write(&staged_plist, plist).map_err(|e| e.to_string())?;
-    let mut resolver_domains = vec![config.domain.as_str()];
-    for route in config.routes.iter().filter(|route| route.enabled) {
-        if let Some(hostname) = route.hostname.as_deref() {
-            if hostname != config.domain && !hostname.ends_with(&format!(".{}", config.domain)) {
-                resolver_domains.push(hostname);
-            }
-        }
-    }
+    let mut resolver_domains = if lan_enabled {
+        let mut domains = vec![config.domain.as_str()];
+        let default_suffix = format!(".{}", config.domain);
+        domains.extend(
+            config
+                .routes
+                .iter()
+                .filter(|route| route.enabled)
+                .filter_map(|route| route.hostname.as_deref())
+                .filter(|hostname| !hostname.ends_with(&default_suffix)),
+        );
+        domains.retain(|domain| !is_localhost_name(domain));
+        domains
+    } else {
+        Vec::new()
+    };
     resolver_domains.sort_unstable();
     resolver_domains.dedup();
     let resolver_domains = resolver_domains
@@ -375,6 +413,8 @@ pub fn install_service(app: &tauri::AppHandle, config: Config) -> Result<(), Str
 source_executable={source_executable}
 source_config={source_config}
 source_plist={source_plist}
+local_enabled={local_enabled}
+lan_required={lan_required}
 set -- {resolver_domains}
 for domain in "$@"; do
   resolver="/etc/resolver/$domain"
@@ -417,6 +457,16 @@ trap rollback EXIT
 if [ -f "$service_dir/$proxy_bypass_state" ]; then
   /bin/cp "$service_dir/$proxy_bypass_state" "$work/new/$proxy_bypass_state"
 fi
+if [ -e "$service_dir/tls" ] || [ -L "$service_dir/tls" ]; then
+  [ -d "$service_dir/tls" ] && [ ! -L "$service_dir/tls" ] || fail "本机 CA 目录无效"
+  /bin/cp -pR "$service_dir/tls" "$work/new/tls"
+fi
+if [ "$local_enabled" = 1 ]; then
+  "$work/new/dns-x-service" --prepare-local-tls "$work/new/tls"
+  /usr/bin/openssl x509 -in "$work/new/tls/ca.pem" -outform DER -out "$work/new/localhost-ca.cer"
+elif [ -f "$service_dir/localhost-ca.cer" ] && [ ! -L "$service_dir/localhost-ca.cer" ]; then
+  /usr/bin/install -m 644 "$service_dir/localhost-ca.cer" "$work/new/localhost-ca.cer"
+fi
 /bin/cp "$source_plist" "$work/new.plist"
 /usr/bin/plutil -lint -s "$work/new.plist"
 /bin/chmod -RN "$work/new"
@@ -441,14 +491,21 @@ swapped=1
 /bin/launchctl bootstrap system "$plist"
 ready=0
 for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-  if [ -f "$service_dir/status.json" ] && [ "$(/usr/bin/plutil -extract running raw -o - "$service_dir/status.json" 2>/dev/null || true)" = true ]; then ready=1; break; fi
+  status="$service_dir/status.json"
+  if [ -f "$status" ] \
+    && {{ [ "$local_enabled" = 0 ] || [ "$(/usr/bin/plutil -extract localRunning raw -o - "$status" 2>/dev/null || true)" = true ]; }} \
+    && {{ [ "$lan_required" = 0 ] || [ "$(/usr/bin/plutil -extract lanRunning raw -o - "$status" 2>/dev/null || true)" = true ]; }}; then
+    ready=1
+    break
+  fi
   /bin/sleep 1
 done
 if [ "$ready" != 1 ]; then
-  detail=$(/usr/bin/plutil -extract lastError raw -o - "$service_dir/status.json" 2>/dev/null || true)
+  detail=$(/usr/bin/plutil -extract localError raw -expect string -o - "$status" 2>/dev/null || true)
+  [ -n "$detail" ] || detail=$(/usr/bin/plutil -extract lastError raw -expect string -o - "$status" 2>/dev/null || true)
   fail "后台服务未能启动，已尝试恢复原配置。$detail"
 fi
-/bin/mkdir -p /etc/resolver
+[ "$#" = 0 ] || /bin/mkdir -p /etc/resolver
 printf '%s\nnameserver 127.0.0.1\nport 53\n' "$marker" > "$work/resolver"
 for domain in "$@"; do
   /usr/bin/install -o root -g wheel -m 644 "$work/resolver" "/etc/resolver/$domain"
@@ -468,29 +525,35 @@ committed=1
         source_executable = shell_quote(&staged_executable.to_string_lossy()),
         source_config = shell_quote(&staged_config.to_string_lossy()),
         source_plist = shell_quote(&staged_plist.to_string_lossy()),
-        resolver_domains = resolver_domains
+        resolver_domains = resolver_domains,
+        local_enabled = u8::from(local_enabled),
+        lan_required = u8::from(lan_required)
     );
-    administrator(&script)?;
+    administrator(&script, SERVICE_PROMPT)?;
     save_config(app, config).map_err(|e| format!("服务已启动，但本地配置保存失败：{e}"))
 }
 
 pub fn stop_service() -> Result<(), String> {
-    administrator(&format!("{}\nclear_proxy_bypass\nstop_loaded\n/bin/launchctl disable \"system/$label\"\nremove_resolvers\n/bin/rm -f \"$service_dir/status.json\"\n", preamble()))
+    administrator(&format!("{}\nclear_proxy_bypass\nstop_loaded\n/bin/launchctl disable \"system/$label\"\nremove_resolvers\n/bin/rm -f \"$service_dir/status.json\"\n", preamble()), SERVICE_PROMPT)
 }
 
 pub fn uninstall_service() -> Result<(), String> {
-    administrator(&format!(
-        r#"{}
+    administrator(
+        &format!(
+            r#"{}
 clear_proxy_bypass
 if [ -f "$service_dir/$proxy_bypass_state" ] && [ "$(/usr/bin/plutil -convert json -o - "$service_dir/$proxy_bypass_state")" != '{{}}' ]; then
   fail "其他网络位置仍有 LanDNS 的代理绕过规则，记录已保留。请切换到相应网络位置并停止服务后，再卸载。"
 fi
 stop_loaded
+remove_local_ca "$service_dir/tls/ca.pem"
 remove_resolvers
 /bin/rm -f "$plist"
 /bin/rm -rf "$service_dir"
 /bin/launchctl enable "system/$label"
 "#,
-        preamble()
-    ))
+            preamble()
+        ),
+        SERVICE_PROMPT,
+    )
 }

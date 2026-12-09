@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod engine;
+mod local_tls;
+mod local_trust;
 mod mdns;
 mod model;
 mod ngrok;
@@ -12,9 +14,10 @@ use hickory_proto::{
     op::{Message, MessageType, Query},
     rr::{Name, RData, RecordType},
 };
-use model::{Config, DiagnosticResult, Snapshot};
+use model::{is_localhost_name, Config, DiagnosticResult, Snapshot};
 use std::{
-    net::UdpSocket,
+    net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
+    path::Path,
     process::Command,
     time::{Duration, Instant},
 };
@@ -71,14 +74,73 @@ async fn stop_service(state: tauri::State<'_, Operations>) -> Result<(), String>
 #[tauri::command]
 async fn uninstall_service(state: tauri::State<'_, Operations>) -> Result<(), String> {
     let _guard = state.0.lock().await;
-    tauri::async_runtime::spawn_blocking(platform::uninstall_service)
+    tauri::async_runtime::spawn_blocking(|| {
+        if let Some(der) = local_trust::published_certificate()? {
+            local_trust::remove_trust(&der)?;
+        }
+        platform::uninstall_service()
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn trust_local_certificate(state: tauri::State<'_, Operations>) -> Result<(), String> {
+    let _guard = state.0.lock().await;
+    tauri::async_runtime::spawn_blocking(local_trust::trust)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn open_local_certificate(state: tauri::State<'_, Operations>) -> Result<(), String> {
+    let _guard = state.0.lock().await;
+    tauri::async_runtime::spawn_blocking(local_trust::open_certificate)
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 async fn diagnose(app: tauri::AppHandle, hostname: String) -> Result<DiagnosticResult, String> {
     let start = Instant::now();
+    if is_localhost_name(&hostname) {
+        return tauri::async_runtime::spawn_blocking(move || {
+            let snapshot = platform::snapshot(&app)?;
+            if !snapshot.config.local_hostnames().contains(&hostname) {
+                return Err("请输入已启用的 .localhost 项目域名。".into());
+            }
+            let ports = [
+                snapshot.config.local_http_port,
+                snapshot.config.local_https_port,
+            ];
+            let ok = snapshot.service.local_running
+                && ports.iter().all(|&port| {
+                    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+                    TcpStream::connect_timeout(&address, Duration::from_millis(500)).is_ok()
+                });
+            let message = if ok {
+                format!(
+                    "本机 HTTP {} 和 HTTPS {} 入口均可连接。",
+                    ports[0], ports[1]
+                )
+            } else {
+                snapshot
+                    .service
+                    .local_error
+                    .unwrap_or_else(|| "本机入口未就绪，请确认服务已启动。".into())
+            };
+            Ok(DiagnosticResult {
+                hostname,
+                expected_ip: None,
+                resolved_ip: None,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+                ok,
+                message,
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    }
     let query_name = hostname.clone();
     let (expected_ip, answer) = tauri::async_runtime::spawn_blocking(move || {
         let config = platform::load_config(&app)?;
@@ -173,18 +235,22 @@ fn query_local_dns(hostname: &str) -> Result<String, String> {
         .ok_or_else(|| format!("未收到 A 记录（{}）", response.response_code()))
 }
 
-pub(crate) fn open_configured_http(app: &tauri::AppHandle, url: &str) -> Result<(), String> {
+pub(crate) fn open_configured_url(app: &tauri::AppHandle, url: &str) -> Result<(), String> {
     let parsed = url::Url::parse(url).map_err(|_| "地址格式无效。")?;
     let config = platform::load_config(app)?;
     let host = parsed.host_str().unwrap_or_default();
-    let local = config.resolves_hostname(host);
+    let port = parsed.port_or_known_default();
+    let lan_url = config.resolves_hostname(host) && parsed.scheme() == "http" && port == Some(80);
+    let local_url = is_localhost_name(host)
+        && (parsed.scheme() == "http" && port == Some(config.local_http_port)
+            || parsed.scheme() == "https" && port == Some(config.local_https_port))
+        && config.local_hostnames().iter().any(|name| name == host);
     let docs = ["support.apple.com", "v2.tauri.app"].contains(&host);
     if !parsed.username().is_empty()
         || parsed.password().is_some()
-        || !(local && parsed.scheme() == "http" && parsed.port_or_known_default() == Some(80)
-            || docs && parsed.scheme() == "https" && parsed.port_or_known_default() == Some(443))
+        || !(lan_url || local_url || docs && parsed.scheme() == "https" && port == Some(443))
     {
-        return Err("仅允许打开已配置项目域名的 HTTP 页面或官方帮助页面。".into());
+        return Err("仅允许打开已配置的项目网址或官方帮助页面。".into());
     }
     let status = Command::new("/usr/bin/open")
         .arg(parsed.as_str())
@@ -199,7 +265,7 @@ pub(crate) fn open_configured_http(app: &tauri::AppHandle, url: &str) -> Result<
 
 #[tauri::command]
 fn open_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
-    open_configured_http(&app, &url)
+    open_configured_url(&app, &url)
 }
 
 #[tauri::command]
@@ -230,6 +296,17 @@ fn updater_available() -> bool {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--prepare-local-tls") {
+        let result = std::env::args_os()
+            .nth(2)
+            .ok_or_else(|| "缺少本机证书目录。".to_string())
+            .and_then(|dir| local_tls::ensure_ca(Path::new(&dir)));
+        if let Err(error) = result {
+            eprintln!("LanDNS: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Some(command @ ("--sync-proxy-bypass" | "--clear-proxy-bypass")) =
         std::env::args().nth(1).as_deref()
     {
@@ -270,6 +347,8 @@ fn main() {
             start_service,
             stop_service,
             uninstall_service,
+            trust_local_certificate,
+            open_local_certificate,
             diagnose,
             open_url,
             restart_app,

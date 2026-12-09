@@ -690,11 +690,14 @@ name = "dns-x"
 version = "1.1.4"
 dependencies = [
  "bytes",
+ "core-foundation 0.10.1",
  "hickory-proto",
  "http-body-util",
  "hyper",
  "hyper-util",
  "if-addrs",
+ "security-framework",
+ "security-framework-sys",
  "serde",
  "serde_json",
  "tauri",
@@ -702,6 +705,7 @@ dependencies = [
  "tauri-plugin-updater",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "url",
 ]
 

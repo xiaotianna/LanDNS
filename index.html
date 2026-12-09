@@ -6,11 +6,12 @@
     <meta name="color-scheme" content="light dark" />
     <script>
       try {
-        const theme = localStorage.getItem('dns-x-theme')
-        if (theme === 'light' || theme === 'dark') {
-          document.documentElement.setAttribute('data-theme', theme)
-          document.querySelector('meta[name="color-scheme"]').content = theme
-        }
+        const stored = localStorage.getItem('dns-x-theme')
+        const dark =
+          stored === 'dark' ||
+          (stored !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches)
+        document.documentElement.classList.toggle('dark', dark)
+        document.querySelector('meta[name="color-scheme"]').content = dark ? 'dark' : 'light'
       } catch {}
     </script>
     <title>LanDNS</title>
