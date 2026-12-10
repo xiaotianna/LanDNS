@@ -28,15 +28,41 @@ LanDNS 自带 DNS 服务与 HTTP 代理，使用安装包不需要额外安装 d
 
 ### 添加项目
 
-填写本地网址和访问网址。
+示例项目运行在 `http://localhost:3002`。访问网址填入 `app` 后，表单会预览完整的局域网地址 `http://app.dev.home.arpa`。
 
 ![LanDNS 添加本地项目](docs/screenshots/projects.jpg)
 
+### 其他设备
+
+添加局域网项目后，「其他设备」会列出项目网址，并显示手机或其他电脑需要填写的 DNS 地址。
+
+![其他设备页显示示例 DNS 地址和可复制的项目网址](docs/screenshots/devices.jpg)
+
+### 公网分享
+
+选择项目后，LanDNS 会带入本地地址。图中是启动 ngrok 分享前的配置界面。
+
+![公网分享页中的项目选择、本地地址和开始分享按钮](docs/screenshots/public-sharing.jpg)
+
 ### 设置
 
-主题、更新和服务在「通用」。端口在「本机」。网络与检测在「网络」。
+在「通用」切换主题、检查更新和查看共享服务的安装状态。
 
-![LanDNS 设置](docs/screenshots/settings.jpg)
+![通用设置中的主题、更新和共享服务](docs/screenshots/settings.jpg)
+
+<details>
+<summary>本机设置 · HTTP、HTTPS 端口与证书状态</summary>
+
+![本机设置中的证书信任状态及 HTTP、HTTPS 端口](docs/screenshots/settings-local.jpg)
+
+</details>
+
+<details>
+<summary>网络设置 · 域名检测、网址后缀与 DNS</summary>
+
+![网络设置中的局域网地址、域名检测和 DNS 配置](docs/screenshots/settings-network.jpg)
+
+</details>
 
 ## 支持的平台
 
